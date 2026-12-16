@@ -6,3 +6,4 @@
 - [lab2](lab2) — выборка и фильтрация, отчёт в [otchet.pdf](lab2/otchet.pdf)
 - [lab3](lab3) — соединения, сводки и представления, отчёт в [otchet.pdf](lab3/otchet.pdf)
 - [lab4](lab4) — оконные функции, отчёт в [otchet.pdf](lab4/otchet.pdf)
+- [lab5](lab5) — транзакции, функции и триггеры, отчёт в [otchet.pdf](lab5/otchet.pdf)
