@@ -1,250 +1,156 @@
 # Лабораторная работа 6
 
-Работа с Docker и Docker Compose
+Современные возможности PostgreSQL и оптимизация запросов
 
 Выполнил: Самир Альхну
 
-Проект состоит из трёх частей: `backend` — REST API на FastAPI с PostgreSQL, `java` — приложение на Spring Boot, `nginx` — nginx, собираемый из исходников, вместе с билдом фронта. В работе я запустил готовый контейнер nginx, посмотрел его логи и параметры, написал три Dockerfile, сравнил два способа сборки и поднял всё одним стеком через Docker Compose.
+База та же, маркетплейс из первых работ. PostgreSQL 18, база `marketplace`. В работе я добавил к товарам характеристики в JSONB, снял планы трёх запросов из лаб 3 и 4, ускорил их индексами и проверил, сколько индексы стоят при вставке.
 
-Окружение: Windows 11 и Docker Desktop, движок работает в WSL2. Команды запускал из PowerShell в папке проекта. Docker 29.9.3, Compose v5.7.0. Отдельного дистрибутива Linux и `jq` на хосте нет, поэтому `jq` работает в контейнере `ghcr.io/jqlang/jq`, а вывод `docker inspect` приходит ему по пайпу.
+Файлы в папке, запускать по порядку:
 
-Что сделано по пунктам задания:
+| Файл | Что делает |
+|---|---|
+| `load.sql` | Догружает 100 000 заказов и 200 000 позиций, чтобы планы были показательными |
+| `jsonb.sql` | Добавляет столбец `attributes` и заполняет его по категориям |
+| `queries.sql` | Выборки из JSONB: операторы `->`, `->>`, `@>` |
+| `optimize.sql` | Планы до индексов, создание индексов, планы после, GIN, замер вставки |
 
-| № | Пункт задания | Команды | Скриншот |
-|---|---|---|---|
-| 1 | Окружение | `docker version`, `docker compose version` | `docker-version.png` |
-| 2 | Контейнер nginx `alpine3.20`, порт 8000, фоновый режим | `docker run -d --name alhnu-my-nginx -p 8000:80 nginx:alpine3.20` | `nginx-run.png` |
-| 3 | Приветственная страница | `curl.exe http://localhost:8000` | `nginx-page.png` |
-| 4 | Логи приложения | `docker logs alhnu-my-nginx` | `nginx-logs.png` |
-| 5 | Инспектирование контейнера через `jq` | `docker inspect ... \| docker run --rm -i ghcr.io/jqlang/jq` | `inspect-jq.png` |
-| 6 | Dockerfile для Python | `docker build -t user-backend backend` | `backend-build.png` |
-| 7 | Dockerfile для Java, обычная сборка | `docker build -t javaapp:huge -f plain.Dockerfile .` | `java-plain-build.png` |
-| 8 | Dockerfile для Java, multi-stage | `docker build -t javaapp:slim -f multi-stage.Dockerfile .` | `java-multistage-build.png` |
-| 9 | Сравнение образов | `docker images javaapp`, `curl` к обоим контейнерам | `java-images.png` |
-| 10 | Compose: сервисы `api`, `db`, `nginx` | `docker compose up -d --build` | `compose-up.png` |
-| 11 | Проверка стека | `docker compose ps`, `curl http://localhost` | `compose-check.png`, `compose-stable.png` |
+Все скрипты можно запускать повторно.
 
-## Окружение
+## Подготовка данных
 
-![docker version и docker compose version](img/docker-version.png)
+После лаб 2 и 5 в таблице позиций было около 2 400 строк. На таком объёме планировщику всегда дешевле прочитать таблицу целиком, и разница между сканированием и индексом не видна. Поэтому я догрузил заказы: 100 000 заказов и по две позиции в каждый.
 
-Версии клиента и сервера совпадают, 29.9.3. Сервер работает на `linux/amd64`, ядро `6.18.58.1-microsoft-standard-WSL2`: контейнеры выполняются в виртуальной машине WSL2, Windows только передаёт команды демону.
+![догрузка заказов](img/load.png)
 
-## Контейнер nginx
+Стало 101 203 заказа и 202 405 позиций. Каждый товар встречается в позициях одинаково часто, около 169 раз.
 
-```
-docker run -d --name alhnu-my-nginx -p 8000:80 nginx:alpine3.20
-```
+## Характеристики товаров в JSONB
 
-`-d` запускает контейнер в фоновом режиме, `--name` задаёт имя, `-p 8000:80` пробрасывает порт 8000 хоста на 80 порт контейнера. Образа локально не было, Docker скачал `nginx:alpine3.20` с Docker Hub и напечатал ID созданного контейнера.
+У разных категорий разные характеристики: у смартфона диагональ и память, у книги число страниц и год. Заводить под каждую столбец неудобно, поэтому характеристики лежат в одном столбце `attributes` типа JSONB.
 
-![docker run и docker ps](img/nginx-run.png)
+```sql
+ALTER TABLE products ADD COLUMN IF NOT EXISTS attributes JSONB;
 
-`docker ps` показывает `alhnu-my-nginx` со статусом `Up` и портом `0.0.0.0:8000->80/tcp`.
-
-![curl http://localhost:8000](img/nginx-page.png)
-
-По адресу `http://localhost:8000` отдаётся приветственная страница nginx. Я запросил её через `curl.exe`, чтобы ответ был виден в терминале.
-
-## Логи
-
-![docker logs до и после обновления страницы](img/nginx-logs.png)
-
-В официальном образе nginx access log и error log ведутся в `/dev/stdout` и `/dev/stderr`, поэтому их читает `docker logs`. Сначала я вывел последнюю строку: один `GET /` с кодом 200 от предыдущего запроса. Затем снова запросил страницу и повторил вывод с двумя строками: появился второй `GET /` с новым временем. Каждое обновление страницы добавляет в лог одну строку.
-
-## Инспектирование контейнера
-
-`docker inspect` возвращает массив с одним объектом: всё, что Docker знает о контейнере. Нужные поля я нашёл по полному выводу, дальше выбирал их через jq:
-
-- `.[0].Created` — время создания контейнера;
-- `.[0].Config.Env[]` с `select(startswith("NGINX_VERSION"))` — версия nginx из переменной окружения образа;
-- `.[0].NetworkSettings.Networks.bridge.IPAddress` — адрес в сети `bridge`.
-
-![docker inspect и jq](img/inspect-jq.png)
-
-Контейнер создан `2026-12-18T00:45:19Z`, nginx версии `1.27.3`, IP-адрес `172.17.0.3`. Флаг `-r` убирает кавычки из строк вывода jq. Слово `NGINX_VERSION` я передал в jq через `--arg k`: кавычки внутри аргумента внешней программы из PowerShell теряются, а так фильтр остаётся без кавычек.
-
-## Dockerfile для Python
-
-```dockerfile
-FROM python:3.12
-
-WORKDIR /app
-
-# Файлы pdm: описание проекта и лок-файл с зафиксированными версиями
-COPY pyproject.toml pdm.lock ./
-
-# Исходный код приложения
-COPY src ./src
-COPY README.md ./
-
-# Зависимости и само приложение
-RUN pip install --no-cache-dir pdm \
-    && pdm install --prod
-
-# pdm ставит пакеты в .venv внутри проекта
-ENV PATH="/app/.venv/bin:$PATH"
-
-ENTRYPOINT ["python", "-m", "user_backend"]
+UPDATE products SET attributes = jsonb_build_object(
+    'screen',  (ARRAY[5.5, 6.1, 6.7, 15.6])[1 + id % 4],
+    'memory',  (ARRAY[64, 128, 256, 512])[1 + id % 4],
+    'color',   (ARRAY['чёрный', 'белый', 'синий'])[1 + id % 3]
+)
+WHERE attributes IS NULL AND category_id IN (6, 7);
 ```
 
-Инструкции идут в порядке из задания. Базовый образ `python:3.12`. Первыми копируются файлы pdm, за ними исходники. `pdm install --prod` ставит зависимости с версиями из `pdm.lock` и само приложение, dev-зависимости не трогает. pdm создаёт для проекта виртуальное окружение `.venv`, поэтому я добавил его `bin` в `PATH`: иначе `python` из образа не видит fastapi и sqlalchemy. `ENTRYPOINT` записан в exec-форме: `python` становится процессом с PID 1 и получает сигналы напрямую.
+![столбец attributes и заполнение для электроники, аудио и книг](img/jsonb_a.png)
 
-Одна правка вне Dockerfile. `README.md` шаблона был в кодировке Windows-1251, а pdm при установке читает readme как UTF-8, и сборка падала с `UnicodeDecodeError`. Пересохранил файл в UTF-8, содержимое то же.
+Таких обновлений шесть, по числу групп категорий: электроника, аудио, книги, одежда, дом, спорт. Заполнены все 1200 товаров.
 
-![docker build и размер образа user-backend](img/backend-build.png)
+![заполнение для одежды, дома и спорта](img/jsonb_b.png)
 
-Образ `user-backend` весит 1.78 ГБ. Основную часть занимает базовый `python:3.12` на Debian, слой с зависимостями и приложением — 115 МБ.
+## Запросы к JSONB
 
-## Dockerfile для Java
+`->` возвращает значение как JSON, `->>` как текст. `@>` истинен, если документ содержит заданный фрагмент.
 
-Приложение собирается Maven'ом в jar. Первый Dockerfile обычный: сборка и запуск в одном образе (`java/plain.Dockerfile`).
+```sql
+SELECT title, attributes->'memory' AS memory_json, attributes->>'memory' AS memory_text
+FROM products
+WHERE category_id = 6
+ORDER BY id
+LIMIT 5;
 
-```dockerfile
-FROM maven:3.8.5-openjdk-17-slim
-
-WORKDIR /app
-
-COPY pom.xml ./
-COPY src ./src
-
-RUN mvn clean package -DskipTests
-
-RUN cp /app/target/*.jar app.jar
-
-ENTRYPOINT ["java", "-jar", "app.jar"]
+SELECT title, price, attributes->>'color' AS color, attributes->>'memory' AS memory
+FROM products
+WHERE attributes @> '{"memory": 512, "color": "белый"}'
+ORDER BY price
+LIMIT 5;
 ```
 
-Второй — multi-stage (`java/multi-stage.Dockerfile`).
+![запросы к JSONB](img/queries.png)
 
-```dockerfile
-FROM maven:3.8.5-openjdk-17-slim AS build
+В первом запросе `memory_json` выводится с кавычками, потому что тип у него `jsonb`, а `memory_text` без кавычек, это текст. Во втором фильтр `@>` отбирает товары, у которых совпадают оба ключа. Таких 18 из 1200, товаров с памятью 512 без учёта цвета 55.
 
-WORKDIR /app
+## Планы до индексов
 
-COPY pom.xml ./
-COPY src ./src
+`EXPLAIN ANALYZE` выполняет запрос и показывает для каждого узла плана оценку стоимости, фактическое время и число строк. Я взял три запроса, которые площадка выполняет постоянно: выручка по товару, история заказов покупателя за месяц, каталог категории с сортировкой по цене.
 
-RUN mvn clean package -DskipTests
+```sql
+EXPLAIN ANALYZE
+SELECT p.title, sum(oi.quantity * oi.unit_price) AS revenue
+FROM order_items AS oi
+JOIN products AS p ON p.id = oi.product_id
+WHERE oi.product_id = 77
+GROUP BY p.title;
 
-FROM eclipse-temurin:17.0.14_7-jre-jammy
-
-WORKDIR /app
-
-COPY --from=build /app/target/*.jar app.jar
-
-ENTRYPOINT ["java", "-jar", "app.jar"]
+EXPLAIN ANALYZE
+SELECT id, status, created_at
+FROM orders
+WHERE user_id = 5 AND created_at >= now() - interval '30 days';
 ```
 
-Каждая инструкция `FROM` начинает новую стадию. Стадия `build` повторяет обычную сборку до `RUN mvn clean package`. Дальше начинается второй образ `eclipse-temurin:17.0.14_7-jre-jammy`, в нём только JRE. `COPY --from=build` переносит из первой стадии один jar. Maven, JDK, исходники и `.m2` со скачанными зависимостями во второй образ не попадают. Финальным получается образ последней стадии.
+![план выручки по товару без индекса](img/before_oi.png)
 
-Теги поставил `javaapp:huge` и `javaapp:slim`: имя репозитория в Docker должно быть в нижнем регистре, вариант `javaApp` из README команда `docker build` отвергает.
+![планы истории заказов и каталога без индексов](img/before_rest.png)
 
-![сборка javaapp:huge из plain.Dockerfile](img/java-plain-build.png)
+Все три плана читают таблицы целиком. По товару 77 запрос прошёл 202 405 позиций двумя параллельными рабочими процессами и отбросил 202 236 строк, время 7.40 мс. История заказов прочитала 101 203 заказа, отбросила 100 338, время 3.47 мс. Каталог прочитал 1200 товаров, отбросил 1091, время 0.18 мс.
 
-![сборка javaapp:slim из multi-stage.Dockerfile](img/java-multistage-build.png)
+## Индексы и планы после
 
-Оба образа я запускал и сравнивал:
+```sql
+CREATE INDEX IF NOT EXISTS idx_order_items_product ON order_items (product_id);
+CREATE INDEX IF NOT EXISTS idx_orders_user_created ON orders (user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_products_category_price ON products (category_id, price);
+ANALYZE;
+```
 
-| Параметр | `javaapp:huge` | `javaapp:slim` |
+Индексы подобраны под условия запросов:
+
+- `idx_order_items_product` — под условие `product_id = 77`. У позиции товара это самый частый путь к данным: карточка товара, выручка, статистика продаж.
+- `idx_orders_user_created` — составной, под два условия сразу: `user_id` на равенство, `created_at` на диапазон. Составной индекс работает, когда задан первый столбец, поэтому пользователь стоит первым.
+- `idx_products_category_price` — под каталог категории: `category_id` на равенство, `price` на диапазон и на сортировку.
+
+![план выручки по товару после индекса](img/after_oi.png)
+
+![планы истории заказов и каталога после индексов](img/after_rest.png)
+
+Сравнение по планам:
+
+| Запрос | Сканирование до | Время до | Сканирование после | Время после |
+|---|---|---|---|---|
+| Выручка по товару 77 | Parallel Seq Scan по `order_items`, 202 405 строк | 7.40 мс | Bitmap Index Scan `idx_order_items_product`, 169 строк | 0.41 мс |
+| Заказы покупателя 5 за месяц | Seq Scan по `orders`, 101 203 строки | 3.47 мс | Bitmap Index Scan `idx_orders_user_created`, 864 строки | 0.44 мс |
+| Каталог категории 6 до 30 000 | Seq Scan по `products`, 1200 строк | 0.18 мс | Bitmap Index Scan `idx_products_category_price`, 109 строк | 0.11 мс |
+
+Первые два запроса ускорились в 18 и 8 раз: вместо чтения всей таблицы читаются только строки по условию. Третий изменил план, но время почти то же: товаров всего 1200, и полная проверка дешёвая. Выгоду этот индекс даст, когда каталог вырастет.
+
+Bitmap Index Scan сначала находит в индексе номера нужных строк, затем Bitmap Heap Scan читает их из таблицы. Поле `Rows Removed by Filter` в новых планах исчезло: лишних строк больше нет.
+
+## GIN-индекс по JSONB
+
+B-tree сравнивает значения целиком, поэтому для вхождения `@>` он не годится. Для этого есть GIN: он хранит список элементов и для каждого элемента список документов, где он встречается.
+
+```sql
+EXPLAIN ANALYZE
+SELECT title, attributes->>'pages' AS pages
+FROM products WHERE attributes @> '{"pages": 270, "year": 2000}';
+
+CREATE INDEX IF NOT EXISTS idx_products_attributes ON products USING GIN (attributes);
+ANALYZE products;
+```
+
+![план запроса по JSONB до и после GIN-индекса](img/gin.png)
+
+Без индекса Seq Scan проверил все 1200 товаров и отбросил 1199, время 0.21 мс. С индексом план стал Bitmap Index Scan по `idx_products_attributes`, в Index Cond стоит то же условие `@>`, время 0.03 мс.
+
+## Цена индексов
+
+Каждый индекс занимает место на диске и обновляется при каждой вставке, обновлении и удалении. Для замера я создал две временные таблицы без индексов и с двумя индексами и вставил в каждую одни и те же 100 000 позиций. Время показывает `\timing`.
+
+![вставка 100 000 строк без индексов и с индексами](img/insert.png)
+
+| Таблица | Индексы | Время вставки 100 000 строк |
 |---|---|---|
-| Dockerfile | `plain.Dockerfile` | `multi-stage.Dockerfile` |
-| Базовый образ | `maven:3.8.5-openjdk-17-slim` | `eclipse-temurin:17.0.14_7-jre-jammy` |
-| Число стадий | 1 | 2 |
-| Что внутри | Maven, JDK 17, `.m2` (72 МБ), `target` (22 МБ), `app.jar` | JRE 17 и `app.jar` (22 МБ) |
-| Размер | 892 МБ | 415 МБ |
-| Ответ на `GET /api/v1/system` | JSON с данными системы | тот же JSON |
+| `insert_plain` | нет | 40.2 мс |
+| `insert_indexed` | по `product_id`, по `(order_id, product_id)` | 123.7 мс |
 
-Разница 477 МБ, `slim` меньше в 2.15 раза. Приложение в образах одно и то же: оба контейнера на запрос `GET /api/v1/system` вернули одинаковый JSON.
+С двумя индексами вставка медленнее в 3 раза: каждая строка добавляется не только в таблицу, но и в оба индекса. Поэтому индексы я ставил только под запросы, которые выполняются часто, а не на все столбцы подряд.
 
-![docker images javaapp, запросы к обоим контейнерам, docker ps](img/java-images.png)
-
-## Docker Compose
-
-```yaml
-services:
-  api:
-    build: ./backend
-    networks:
-      - frontend
-      - backend
-    ports:
-      - "8080:8080"
-    env_file:
-      - backend/.env
-    depends_on:
-      db:
-        condition: service_healthy
-
-  db:
-    image: postgres:17
-    networks:
-      - backend
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: devopsLabs
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d devopsLabs"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
-  nginx:
-    build: ./nginx
-    networks:
-      - frontend
-    ports:
-      - "80:80"
-    volumes:
-      - ./nginx/dist:/public
-    depends_on:
-      - api
-
-networks:
-  frontend:
-  backend:
-
-volumes:
-  postgres_data:
-```
-
-| Сервис | Образ или сборка | Сети | Порт хоста | Тома и монтирования | Переменные окружения |
-|---|---|---|---|---|---|
-| `api` | `build: ./backend` | `frontend`, `backend` | 8080 → 8080 | нет | из файла `backend/.env` |
-| `db` | `postgres:17` | `backend` | нет | том `postgres_data` → `/var/lib/postgresql/data` | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` |
-| `nginx` | `build: ./nginx` | `frontend` | 80 → 80 | bind mount `./nginx/dist` → `/public` | нет |
-
-Сервисы описаны так:
-
-- `api` собирается из `backend/Dockerfile`, состоит в обеих сетях и публикует порт 8080. Переменные окружения берёт из `backend/.env` (копия `.env.example`): адрес базы `db`, пользователь, пароль и имя базы.
-- `db` — образ `postgres:17`, только в сети `backend`. Данные лежат в томе `postgres_data`, который подключён к `/var/lib/postgresql/data`.
-- `nginx` собирается из `nginx/Dockerfile`, сидит в сети `frontend` и публикует порт 80. Билд фронта приходит через bind mount: каталог `./nginx/dist` с хоста внутри контейнера становится `/public`.
-
-Сети разделены по смыслу. `frontend` — то, что видно прокси: `api` и `nginx`. `nginx.conf` проксирует `/api/v1` на `api:8080`, имя сервиса Compose превращает в DNS-имя внутри сети. `backend` — `api` и `db`. База не видна ни фронту, ни хосту: у `db` нет `ports`. `api` единственный состоит в обеих сетях.
-
-Три места вышли за рамки задания, без них стек не работал.
-
-1. Healthcheck у `db` и `depends_on` с условием `service_healthy` у `api`. Без условия `api` стартовал раньше PostgreSQL и падал: `__main__.py` при запуске создаёт таблицы и не может подключиться. С условием Compose ждёт ответа `pg_isready` и только потом запускает `api`.
-
-2. Версия образа базы. У `postgres` без тега сейчас версия 19, там данные лежат в `/var/lib/postgresql/<версия>/docker`, и образ отказывается стартовать с томом на `/var/lib/postgresql/data`. Задание требует именно этот путь, поэтому взял `postgres:17`.
-
-3. Правка кода шаблона в `backend/src/user_backend/db/session.py`. `api` падал на старте с `ModuleNotFoundError: No module named 'psycopg'`. Адрес базы был записан как `postgresql://...`, а SQLAlchemy 2.1, зафиксированная в `pdm.lock`, по такой схеме ждёт драйвер `psycopg` третьей версии. В зависимостях проекта стоит `psycopg2-binary`. Заменил схему на `postgresql+psycopg2://`.
-
-![docker compose up -d --build](img/compose-up.png)
-
-Стек поднялся одной командой: Compose собрал образы, создал сети `lab6_frontend` и `lab6_backend`, том `lab6_postgres_data` и три контейнера. `db` сначала прошёл healthcheck, за ним запустились `api` и `nginx`.
-
-![docker compose ps и запросы к стеку](img/compose-check.png)
-
-Все три сервиса в статусе `Up`, у базы `(healthy)`. `curl http://localhost/api/v1/users/` вернул `[]`: пустой список пользователей из базы. Запрос прошёл цепочкой: nginx в сети `frontend`, дальше `api`, дальше PostgreSQL в сети `backend`. POST-запрос создал пользователя и вернул его номер `1`, значит запись легла в том `lab6_postgres_data`. Главная страница отдаётся с кодом 200 и типом `text/html`.
-
-![docker compose ps через три минуты после запуска](img/compose-stable.png)
-
-Через три минуты контейнеры те же, в `STATUS` у всех `Up 2–3 minutes`. Перезапусков нет: у сервисов нет `restart`, а упавший контейнер был бы виден как `Exited`.
-
-![docker network ls и docker volume ls](img/compose-networks.png)
-
-`docker network ls` показывает обе сети проекта с драйвером `bridge`, `docker volume ls` — том `lab6_postgres_data`. Останавливается стек командой `docker compose down`: она удаляет контейнеры и сети, том остаётся, пока не добавить флаг `-v`.
+Размер добавленного: `idx_order_items_product` 1392 КБ при таблице 12 МБ, `idx_orders_user_created` 3136 КБ при таблице 6232 КБ, оба индекса по товарам по 56 КБ.
