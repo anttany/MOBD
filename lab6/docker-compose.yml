@@ -1,0 +1,49 @@
+services:
+  api:
+    build: ./backend
+    networks:
+      - frontend
+      - backend
+    ports:
+      - "8080:8080"
+    env_file:
+      - backend/.env
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    # В образах 18+ данные лежат в /var/lib/postgresql/<версия>/docker и том
+    # на /var/lib/postgresql/data образ отказывается стартовать.
+    image: postgres:17
+    networks:
+      - backend
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: devopsLabs
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d devopsLabs"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  nginx:
+    build: ./nginx
+    networks:
+      - frontend
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/dist:/public
+    depends_on:
+      - api
+
+networks:
+  frontend:
+  backend:
+
+volumes:
+  postgres_data:
