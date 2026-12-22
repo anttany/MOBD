@@ -93,39 +93,46 @@ FROM daily
 ORDER BY day
 LIMIT 8;
 
--- Самый дорогой товар категории через GROUP BY.
--- Совпадение цены оставляет несколько строк, название достаётся вторым соединением.
-SELECT
-    c.name AS category,
-    p.title AS name,
-    p.price
-FROM products AS p
-JOIN categories AS c ON c.id = p.category_id
-JOIN (
-    SELECT category_id, max(price) AS max_price
-    FROM products
-    GROUP BY category_id
-) AS top_price
-    ON top_price.category_id = p.category_id
-   AND top_price.max_price = p.price
-WHERE c.parent_id IS NOT NULL
-ORDER BY c.name, p.id;
-
--- Та же задача оконной функцией: одна строка на категорию, название уже в ней.
+-- Задание 6. Задание 2 двумя способами: три самых дорогих товара в категории.
+-- Способ 1: обычная группировка.
 WITH ranked AS (
-    SELECT
-        c.name AS category,
-        p.title AS name,
-        p.price,
-        ROW_NUMBER() OVER (
-            PARTITION BY p.category_id
-            ORDER BY p.price DESC, p.id
-        ) AS rn
+    SELECT c.name AS category, p.title AS name, p.price
+    FROM products AS p
+    JOIN categories AS c ON c.id = p.category_id
+    JOIN products AS stronger
+        ON stronger.category_id = p.category_id
+       AND (stronger.price, -stronger.id) >= (p.price, -p.id)
+    WHERE c.parent_id IS NOT NULL
+    GROUP BY c.name, p.id, p.title, p.price
+    HAVING count(*) <= 3
+)
+SELECT * FROM ranked ORDER BY category, price DESC, name LIMIT 12;
+
+SELECT count(*) AS rows_total FROM (
+    SELECT p.id
+    FROM products AS p
+    JOIN products AS stronger
+        ON stronger.category_id = p.category_id
+       AND (stronger.price, -stronger.id) >= (p.price, -p.id)
+    GROUP BY p.id
+    HAVING count(*) <= 3
+) AS top;
+
+-- Способ 2: оконная функция.
+WITH ranked AS (
+    SELECT c.name AS category, p.title AS name, p.price,
+           ROW_NUMBER() OVER (
+               PARTITION BY p.category_id ORDER BY p.price DESC, p.id
+           ) AS rn
     FROM products AS p
     JOIN categories AS c ON c.id = p.category_id
     WHERE c.parent_id IS NOT NULL
 )
-SELECT category, name, price
-FROM ranked
-WHERE rn = 1
-ORDER BY category;
+SELECT * FROM ranked WHERE rn <= 3 ORDER BY category, rn LIMIT 12;
+
+SELECT count(*) AS rows_total FROM (
+    SELECT ROW_NUMBER() OVER (
+               PARTITION BY category_id ORDER BY price DESC, id
+           ) AS rn
+    FROM products
+) AS ranked WHERE rn <= 3;
